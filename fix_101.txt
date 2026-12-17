@@ -1,0 +1,46 @@
+    def _request_with_retry(self, url: str, headers: dict, payload: dict, phase_label: str) -> dict:
+        """POST with bounded retry on transient failures; wrap all errors into a key-safe ApiError.
+
+        Retries 429 / 5xx and network timeouts/connection errors up to max_retries. A 429 (rate
+        limit) gets a long wait — honoring Retry-After if the provider sends one, else a fixed
+        65s — since a token-per-minute quota resets on a ~60s window, not in the few seconds an
+        exponential backoff gives a transient 5xx. Non-retryable errors (401/403/400, bad
+        response) fail immediately with the provider's status + a truncated body — never the
+        request headers.
+        """
+        last = None
+        for attempt in range(self.max_retries + 1):
+            status = None
+            response_headers = None
+            try:
+                return _http_post(url, headers, payload, self.timeout)
+            except httpx.HTTPStatusError as e:
+                status = e.response.status_code
+                response_headers = e.response.headers
+                body = (e.response.text or "")[:400]
+                last = ApiError(f"{self.provider} API returned HTTP {status}: {body}")
+                if status not in _RETRY_STATUS or attempt == self.max_retries:
+                    raise last
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                last = ApiError(f"{self.provider} API request failed: {type(e).__name__}: {e}")
+                if attempt == self.max_retries:
+                    raise last
+            except httpx.HTTPError as e:
+                # Any other httpx error (e.g. InvalidURL, decoding) — not retryable, fail clean.
+                raise ApiError(f"{self.provider} API request error: {type(e).__name__}: {e}")
+            except ValueError as e:
+                # resp.json() failed — provider returned a non-JSON body.
+                raise ApiError(f"{self.provider} API returned a non-JSON response: {e}")
+            if status == 429:
+                retry_after = response_headers.get("retry-after") if response_headers else None
+                try:
+                    delay = float(retry_after) if retry_after else 65.0
+                except ValueError:
+                    delay = 65.0
+            else:
+                # transient 5xx/timeout: back off (1s, 2s, 4s … capped) and retry
+                delay = min(2 ** attempt, 8)
+            print(f"  [api]   [{phase_label}] transient error, retry "
+                  f"{attempt + 1}/{self.max_retries} in {delay}s…")
+            time.sleep(delay)
+        raise last  # pragma: no cover (loop always returns or raises)
